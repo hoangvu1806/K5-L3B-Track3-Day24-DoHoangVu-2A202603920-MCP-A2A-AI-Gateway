@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>case-review · demo MCP Apps host</title>
+<style>
+  :root { --line: #e4e7ec; --muted: #667085; --soft: #f5f6f8; --accent: #2e548a; --bad: #b42318; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1d2330;
+         background: var(--soft); display: grid; grid-template-columns: 340px 1fr; height: 100vh; }
+  aside { border-right: 1px solid var(--line); background: #fff; display: flex; flex-direction: column;
+          min-height: 0; }
+  aside header { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  aside h1 { font-size: 15px; margin: 0 0 2px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  #cases { overflow: auto; flex: 1; }
+  .case { padding: 6px 14px; border-bottom: 1px solid var(--line); cursor: pointer; display: grid;
+          grid-template-columns: 1fr auto; gap: 0 8px; }
+  .case:hover, .case.active { background: #eef3fa; }
+  .case .id { font-weight: 600; }
+  .case .flag { color: var(--bad); font-size: 12px; }
+  #log { height: 190px; overflow: auto; border-top: 1px solid var(--line); padding: 8px 12px;
+         font: 11px/1.5 ui-monospace, Consolas, monospace; background: #fbfbfc; }
+  #log .out { color: #1f7a4d; } #log .in { color: var(--accent); } #log .err { color: var(--bad); }
+  section { overflow: auto; padding: 16px; }
+  .frame { background: #fff; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  iframe { border: 0; width: 100%; height: 300px; display: block; }
+  #placeholder { color: var(--muted); padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+<aside>
+  <header>
+    <h1>case-review · demo host</h1>
+    <div class="muted">Bấm một case = "model" gọi <code>review_case</code>. UI trong iframe sandbox nói
+      chuyện với host qua JSON-RPC <code>postMessage</code>.</div>
+  </header>
+  <div id="cases"></div>
+  <div id="log"></div>
+</aside>
+<section>
+  <div id="placeholder">Chọn một case bên trái.</div>
+  <div class="frame" id="frameBox" hidden></div>
+</section>
+<script>
+(() => {
+  "use strict";
+  let uiHtml = null;
+  let frame = null;
+  let pendingResult = null;   // {args, result} to deliver once the view is initialized
+
+  const log = (text, cls) => {
+    const line = document.createElement("div");
+    line.textContent = new Date().toLocaleTimeString() + "  " + text;
+    if (cls) line.className = cls;
+    const box = document.getElementById("log");
+    box.appendChild(line); box.scrollTop = box.scrollHeight;
+  };
+
+  async function callTool(name, args, caller) {
+    const res = await fetch("/api/call", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, arguments: args, caller }) });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || res.statusText);
+    return body;
+  }
+
+  async function loadCases(activeId) {
+    const result = await callTool("list_cases", {}, "model");
+    const box = document.getElementById("cases");
+    box.replaceChildren();
+    for (const c of result.structuredContent.cases) {
+      const row = document.createElement("div");
+      row.className = "case" + (c.case_id === activeId ? " active" : "");
+      const id = document.createElement("div"); id.className = "id"; id.textContent = c.case_id;
+      const flag = document.createElement("div"); flag.className = "flag"; flag.textContent = c.flagged ? "⚑ flagged" : "";
+      const issue = document.createElement("div"); issue.className = "muted";
+      issue.textContent = c.primary_issue + " · " + c.confidence + " · " + c.recommended_refund_brl + " BRL";
+      row.append(id, flag, issue);
+      row.addEventListener("click", () => openCase(c.case_id));
+      box.appendChild(row);
+    }
+  }
+
+  async function openCase(caseId) {
+    document.querySelectorAll(".case").forEach((r) =>
+      r.classList.toggle("active", r.firstChild.textContent === caseId));
+    log("model → tools/call review_case " + caseId, "out");
+    const result = await callTool("review_case", { case_id: caseId }, "model");
+    // Each tool call gets a fresh view instance, as an MCP Apps host does.
+    const box = document.getElementById("frameBox");
+    box.replaceChildren();
+    frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.srcdoc = uiHtml;
+    pendingResult = { args: { case_id: caseId }, result };
+    box.appendChild(frame);
+    box.hidden = false;
+    document.getElementById("placeholder").hidden = true;
+  }
+
+  const toView = (msg) => frame.contentWindow.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+
+  window.addEventListener("message", async (event) => {
+    if (!frame || event.source !== frame.contentWindow) return;   // only our view
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0" || !msg.method) return;
+    log("view → " + msg.method, "in");
+    switch (msg.method) {
+      case "ui/initialize":
+        toView({ id: msg.id, result: {
+          protocolVersion: "2026-01-26",
+          hostInfo: { name: "case-review-demo-host", version: "1.0.0" },
+          hostCapabilities: { serverTools: {} },
+          hostContext: { theme: "light", displayMode: "inline" },
+        }});
+        break;
+      case "ui/notifications/initialized":
+        if (pendingResult) {
+          toView({ method: "ui/notifications/tool-input", params: { arguments: pendingResult.args } });
+          toView({ method: "ui/notifications/tool-result", params: pendingResult.result });
+          log("host → tool-input, tool-result", "out");
+          pendingResult = null;
+        }
+        break;
+      case "tools/call":
+        try {
+          const result = await callTool(msg.params.name, msg.params.arguments || {}, "app");
+          toView({ id: msg.id, result });
+          log("host → result of " + msg.params.name + ": " + (result.content?.[0]?.text || ""), "out");
+          await loadCases(msg.params.arguments?.case_id);
+        } catch (err) {
+          toView({ id: msg.id, error: { code: -32000, message: err.message } });
+          log("host → error: " + err.message, "err");
+        }
+        break;
+      case "ui/notifications/size-changed":
+        frame.style.height = Math.max(200, msg.params.height) + "px";
+        break;
+      default:
+        if (msg.id !== undefined) toView({ id: msg.id, error: { code: -32601, message: "not supported" } });
+    }
+  });
+
+  (async () => {
+    uiHtml = (await (await fetch("/api/ui")).json()).html;
+    await loadCases();
+    log("host ready: resource ui://case-review/review.html loaded");
+  })().catch((err) => log("startup failed: " + err.message, "err"));
+})();
+</script>
+</body>
+</html>
